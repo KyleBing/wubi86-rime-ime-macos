@@ -2,12 +2,19 @@ import AppKit
 import Carbon
 import InputMethodKit
 
+// 候选条和光标旁的中/英提示各留一个。IMK 会为每个输入框留一个控制器，窗口不能跟着建。
+enum IMEChrome {
+    static let candidates = CandidatePanelController()
+    static let modeHint = ModeHintController()
+}
+
 /// 玫枫五笔 IMK 控制器：inline preedit + 非激活候选条
 @objc(MeifengInputController)
 final class MeifengInputController: IMKInputController {
     private static weak var activeController: MeifengInputController?
-    private let panel = CandidatePanelController()
-    private let modeHint = ModeHintController()
+    // 全进程共用。每个输入框都有一个控制器，不能各建一套窗口。
+    private var panel: CandidatePanelController { IMEChrome.candidates }
+    private var modeHint: ModeHintController { IMEChrome.modeHint }
     private var currentClient: (any IMKTextInput)?
     // 中英模式跟输入法进程走，换输入框 / 新建控制器时不要丢。
     private static var sharedAsciiMode = false
@@ -119,9 +126,8 @@ final class MeifengInputController: IMKInputController {
         clearPunctuation()
         recentInput = .other
         quotePair.reset()
-        panel.hide()
-        // 输入框失焦后提示不再属于当前会话，立刻收掉，避免残留在别的窗口上。
-        modeHint.hide()
+        // 新输入框可能已经激活并画出提示，这里不能把那一套收掉。
+        hideSharedChrome()
         if !IMEHostWorkarounds.skipsClientTeardown() {
             clearMarkedText()
         }
@@ -132,11 +138,12 @@ final class MeifengInputController: IMKInputController {
     override func hidePalettes() {
         clearPunctuation()
         // 光标提示刚排上时，有的客户端会顺手清一次浮层，这时别把提示清掉。
-        if let until = caretHintArmedUntil, Date() < until {
+        if Self.activeController === self,
+           let until = caretHintArmedUntil, Date() < until {
             super.hidePalettes()
             return
         }
-        modeHint.hide()
+        hideSharedModeHint()
         super.hidePalettes()
     }
 
@@ -446,7 +453,7 @@ final class MeifengInputController: IMKInputController {
         }
         engine.clearComposition()
         clearMarkedText()
-        panel.hide()
+        hideSharedCandidatePanel()
         specialPreedit = ""
         specialPage = 0
     }
@@ -600,7 +607,7 @@ final class MeifengInputController: IMKInputController {
     private func clearPunctuation() {
         punctSymbols = []
         punctPage = 0
-        panel.hide()
+        hideSharedCandidatePanel()
     }
 
     // 编码变化时回到预置候选第一页。
@@ -616,7 +623,7 @@ final class MeifengInputController: IMKInputController {
         insertText(text)
         unmatchedOverflow = ""
         RimeSession.shared.bridgeEngine.clearComposition()
-        panel.hide()
+        hideSharedCandidatePanel()
         clearMarkedText()
         specialPreedit = ""
         specialPage = 0
@@ -653,7 +660,7 @@ final class MeifengInputController: IMKInputController {
             let caret = controller.insertionCaretRect()
             if controller.asciiMode {
                 controller.commitOrClearPending(forceCommitRaw: true)
-                controller.panel.hide()
+                controller.hideSharedCandidatePanel()
                 controller.clearMarkedText()
             }
             controller.modeHint.show(
@@ -749,7 +756,7 @@ final class MeifengInputController: IMKInputController {
             setMarkedText(preedit)
             showCandidates(texts, comments: comments, preedit: rimePreedit)
         } else {
-            panel.hide()
+            hideSharedCandidatePanel()
             if snap.commitText == nil || snap.commitText?.isEmpty == true {
                 clearMarkedText()
             }
@@ -776,7 +783,7 @@ final class MeifengInputController: IMKInputController {
     private func showCandidates(_ texts: [String], comments: [String] = [], preedit: String) {
         // 没有候选时只保留编码下划线，不弹出空候选窗。
         guard !texts.isEmpty else {
-            panel.hide()
+            hideSharedCandidatePanel()
             return
         }
         // 用整段编码的屏幕范围定位，让候选窗从编码左侧正下方开始
@@ -789,15 +796,16 @@ final class MeifengInputController: IMKInputController {
             let start = min(specialPage * pageSize, max(texts.count - 1, 0))
             page = Array(texts[start..<min(start + pageSize, texts.count)])
         }
-        // 长按退格时跳过码表查询，先把候选刷出来；松手后的单次按键会带上编码/备注。
-        let codes = handlingKeyRepeat ? [] : candidateCodes(for: page, preedit: preedit)
+        // 长按退格时跳过编码和备注，先把候选刷出来；松手后的单次按键再补上。
+        let pageRime = Array(comments.prefix(page.count))
+        let codes = handlingKeyRepeat ? [] : candidateCodes(for: page, rimeComments: pageRime, preedit: preedit)
         let pageComments = handlingKeyRepeat ? [] : candidateComments(comments, for: page, preedit: preedit)
         panel.show(candidates: page, codes: codes, comments: pageComments, caretRect: caret) { [weak self] idx in
             _ = self?.selectCandidate(index: idx)
         }
     }
 
-    // 备注：Rime 候选自带的 comment 优先；没有时取码表第四列的备注（云端扩展词库的备注写在这一列）。
+    // 备注：普通输入用码表第四列。z 反查时 librime 的 comment 就是这条词的五笔码，按备注画。
     private func candidateComments(_ rime: [String], for texts: [String], preedit: String) -> [String] {
         guard IMEAppearancePrefs.showCommentInPanel,
               DateTimeCandidates.candidates(for: preedit) == nil else {
@@ -805,24 +813,83 @@ final class MeifengInputController: IMKInputController {
         }
         let typed = RimeSession.shared.bridgeEngine.rawInput()
         let input = typed.isEmpty ? preedit : typed
+        let reverse = Self.isReverseLookup(input)
         let notes = DictLexiconIndex.shared.displayNotes(texts: texts, preedit: input)
         return texts.indices.map { i in
             let value = rime.indices.contains(i)
                 ? rime[i].trimmingCharacters(in: .whitespacesAndNewlines)
                 : ""
-            if !value.isEmpty { return value }
+            if reverse {
+                let code = Self.reverseLookupNote(value, text: texts[i])
+                if !code.isEmpty { return code }
+            } else if !value.isEmpty, !value.hasPrefix("~") {
+                // ~ 开头是还没打完的编码，画在补码位置，不当成备注。
+                return value
+            }
             return notes.indices.contains(i) ? notes[i] : ""
         }
     }
 
-    // 词后编码：普通输入只显示还没打完的后几码；z 反查显示单字五笔码。预置候选没有五笔码。
-    private func candidateCodes(for texts: [String], preedit: String) -> [String] {
+    // 词后编码：补码来自 librime comment 里 ~ 后面的字母。反查的五笔码走备注，这里留空。
+    private func candidateCodes(for texts: [String], rimeComments: [String], preedit: String) -> [String] {
         guard IMEAppearancePrefs.showPreeditInPanel, DateTimeCandidates.candidates(for: preedit) == nil else {
             return []
         }
         let typed = RimeSession.shared.bridgeEngine.rawInput()
         let input = typed.isEmpty ? preedit : typed
-        return DictLexiconIndex.shared.displayCodes(texts: texts, preedit: input)
+        if Self.isReverseLookup(input) {
+            return Array(repeating: "", count: texts.count)
+        }
+        let prefix = input.lowercased().filter { $0.isASCII && $0.isLetter }
+        let showFull = IMEAppearancePrefs.codeDetail == .full
+        return texts.indices.map { i in
+            let comment = rimeComments.indices.contains(i) ? rimeComments[i] : ""
+            return Self.codeFromCompletionComment(comment, prefix: prefix, showFull: showFull)
+        }
+    }
+
+    // 反查备注：comment 里的五笔码原样显示。没有这段时按拆字规则补一个码。
+    private static func reverseLookupNote(_ comment: String, text: String) -> String {
+        let trimmed = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, !trimmed.hasPrefix("~"), commentHasCode(trimmed) {
+            return trimmed
+        }
+        return WubiDictEncoder.encode(word: text)
+    }
+
+    // comment 里有字母才当成编码，避开「拼音」这类提示。
+    private static func commentHasCode(_ comment: String) -> Bool {
+        comment.lowercased().contains { $0.isASCII && $0.isLetter }
+    }
+
+    // z 开头、后面只有字母或结束符 '，与方案里的反查规则一致。
+    private static func isReverseLookup(_ preedit: String) -> Bool {
+        let compact = preedit.lowercased().filter { $0.isASCII && ($0.isLetter || $0 == "'") }
+        return compact.range(of: #"^z[a-z]*'?$"#, options: .regularExpression) != nil
+    }
+
+    // ~ 后面是还没打的字母。完整编码等于已经打过的加上这一段；刚好打满时 comment 为空。
+    private static func codeFromCompletionComment(_ comment: String, prefix: String, showFull: Bool) -> String {
+        let trimmed = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        let remainder = trimmed.hasPrefix("~") ? String(trimmed.dropFirst()) : ""
+        if showFull { return prefix + remainder }
+        return remainder
+    }
+
+    // 只有当前这个输入框还能动共享浮层。
+    private func hideSharedCandidatePanel() {
+        guard Self.activeController === self else { return }
+        panel.hide()
+    }
+
+    private func hideSharedModeHint() {
+        guard Self.activeController === self else { return }
+        modeHint.hide()
+    }
+
+    private func hideSharedChrome() {
+        hideSharedCandidatePanel()
+        hideSharedModeHint()
     }
 
     // 聚焦后隔一小段再量光标。激活当帧客户端经常还没把插入点算出来。
@@ -836,7 +903,7 @@ final class MeifengInputController: IMKInputController {
 
     private func revealModeHintAtCaret(token: Int, attemptsLeft: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-            guard let self, token == self.caretHintToken else { return }
+            guard let self, token == self.caretHintToken, Self.activeController === self else { return }
             if let caret = self.focusedInsertionCaretRect() {
                 // 读当前按键状态，聚焦后才按下的 Caps Lock 也能反映出来
                 let caps = NSEvent.modifierFlags.contains(.capsLock)
@@ -1097,6 +1164,8 @@ final class MeifengInputController: IMKInputController {
     }
 
     @objc private func inputSourceChanged() {
+        // 每个控制器都会收到。只让当前这个处理，避免把别的输入框的编码清掉。
+        guard Self.activeController === self else { return }
         guard let bundleId = Bundle.main.bundleIdentifier else { return }
         let current = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
         let ptr = TISGetInputSourceProperty(current, kTISPropertyBundleID)
@@ -1105,8 +1174,7 @@ final class MeifengInputController: IMKInputController {
             caretHintToken += 1
             caretHintArmedUntil = nil
             commitOrClearPending(forceCommitRaw: true)
-            panel.hide()
-            modeHint.hide()
+            hideSharedChrome()
             if !IMEHostWorkarounds.skipsClientTeardown() {
                 clearMarkedText()
             }
@@ -1187,7 +1255,7 @@ final class MeifengInputController: IMKInputController {
         let caret = insertionCaretRect()
         if asciiMode {
             commitOrClearPending(forceCommitRaw: true)
-            panel.hide()
+            hideSharedCandidatePanel()
             clearMarkedText()
         }
         modeHint.show(asciiMode: asciiMode, capsLock: capsLockOn, caretRect: caret)

@@ -114,6 +114,7 @@ enum RimeResourceDeployer {
         let user = resolveUserDataURL()
         if containsSchemaFile(at: user) {
             disableSchemaAutoSelectIfNeeded(at: user)
+            keepCompletionCommentsIfNeeded(at: user)
             return (user, user)
         }
         copyMissingBundledFiles(into: user)
@@ -130,6 +131,7 @@ enum RimeResourceDeployer {
             )
             if schemaOK && dictOK {
                 disableSchemaAutoSelectIfNeeded(at: user)
+                keepCompletionCommentsIfNeeded(at: user)
                 return (user, user)
             }
         }
@@ -137,6 +139,7 @@ enum RimeResourceDeployer {
             return nil
         }
         disableSchemaAutoSelectIfNeeded(at: user)
+        keepCompletionCommentsIfNeeded(at: user)
         return (user, user)
     }
 
@@ -224,6 +227,40 @@ enum RimeResourceDeployer {
                 continue
             }
             try? fm.copyItem(at: item, to: target)
+        }
+    }
+
+    // 旧方案用 xform 把候选 comment 清掉。补码就在这段 comment 里（前缀 ~），清掉之后界面只能再索引整份码表。
+    @discardableResult
+    static func keepCompletionCommentsIfNeeded(at root: URL) -> Bool {
+        let url = root.appendingPathComponent(schemaFileName)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        var changed = false
+        var kept: [String] = []
+        for line in normalized.components(separatedBy: "\n") {
+            // 只删这一条清空规则。行尾注释也算，用户自己写的其它 comment_format 保留。
+            var body = line.trimmingCharacters(in: .whitespaces)
+            if let hash = body.firstIndex(of: "#") {
+                body = String(body[..<hash]).trimmingCharacters(in: .whitespaces)
+            }
+            if body == "- xform/.+//" {
+                changed = true
+                continue
+            }
+            kept.append(line)
+        }
+        guard changed else { return false }
+        var out = kept.joined(separator: "\n")
+        if normalized.hasSuffix("\n"), !out.hasSuffix("\n") {
+            out += "\n"
+        }
+        do {
+            try out.write(to: url, atomically: true, encoding: .utf8)
+            UserDictWriter.markNeedsDeploy()
+            return true
+        } catch {
+            return false
         }
     }
 

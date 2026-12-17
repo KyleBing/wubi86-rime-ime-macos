@@ -110,10 +110,21 @@ final class DictLexiconIndex {
     private var byCode: [String: [DictLexiconHit]] = [:]
     private var byText: [String: [DictLexiconHit]] = [:]
     private var stamp = ""
+    // 删词、调序、造词窗口开着时大于 0。关掉后整份索引释放，打字路径不留着。
+    private var lookupHolds = 0
+    // 只留有备注的词。主词库九万条里通常只有几百条，用来画候选备注。
+    private var notesByText: [String: [NoteRef]] = [:]
+    private var noteStamp = ""
     // 主词库没改时沿用上次解析出的导入列表，避免每次按键把整份码表读进内存。
     private var cachedLexiconFiles: [URL] = []
     private var cachedMainStamp = ""
     private let lock = NSLock()
+
+    // 码表第四列的备注，只在非空时收录。
+    private struct NoteRef {
+        var code: String
+        var note: String
+    }
 
     private init() {}
 
@@ -124,9 +135,29 @@ final class DictLexiconIndex {
         lock.unlock()
     }
 
+    // 删词、调序、造词开始时调用。打字显示编码不走这里。
+    func beginLookup() {
+        lock.lock()
+        lookupHolds += 1
+        lock.unlock()
+    }
+
+    // 与 beginLookup 成对。没有任何窗口还要查词时，丢掉整份码表索引。
+    func endLookup() {
+        lock.lock()
+        lookupHolds = max(0, lookupHolds - 1)
+        if lookupHolds == 0 {
+            byCode = [:]
+            byText = [:]
+            stamp = ""
+        }
+        lock.unlock()
+    }
+
     func hits(code: String) -> [DictLexiconHit] {
         lock.lock()
         defer { lock.unlock() }
+        guard lookupHolds > 0 else { return [] }
         reloadIfNeeded()
         return byCode[code.lowercased()] ?? []
     }
@@ -134,39 +165,27 @@ final class DictLexiconIndex {
     func hits(text: String) -> [DictLexiconHit] {
         lock.lock()
         defer { lock.unlock() }
+        guard lookupHolds > 0 else { return [] }
         reloadIfNeeded()
         return byText[text] ?? []
     }
 
-    // 候选条词后要标的编码。普通输入只标还没打的后几码；z 反查标词库里单字的五笔全码。
-    func displayCodes(texts: [String], preedit: String) -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        reloadIfNeeded()
-        let reverse = Self.isReverseLookup(preedit)
-        let prefix = preedit.lowercased().filter { $0.isASCII && $0.isLetter }
-        let showFull = IMEAppearancePrefs.codeDetail == .full
-        return texts.map {
-            displayCodeUnlocked(text: $0, prefix: prefix, reverse: reverse, showFull: showFull)
-        }
-    }
-
-    // 候选条词后要标的备注：取码表第四列的备注，同词多条时优先当前编码命中的那条。
+    // 候选条词后要标的备注：只查有备注的那些词，不把整份码表留在内存里。
     func displayNotes(texts: [String], preedit: String) -> [String] {
         lock.lock()
         defer { lock.unlock() }
-        reloadIfNeeded()
+        reloadNotesIfNeeded()
         let prefix = preedit.lowercased().filter { $0.isASCII && $0.isLetter }
         let reverse = Self.isReverseLookup(preedit)
         return texts.map { text in
-            let all = byText[text] ?? []
+            let all = notesByText[text] ?? []
             guard !all.isEmpty else { return "" }
             // 反查时输入的是拼音，不对编码做筛选。
-            let matched = reverse ? all : all.filter { prefix.isEmpty || $0.entry.code.hasPrefix(prefix) }
+            let matched = reverse ? all : all.filter { prefix.isEmpty || $0.code.hasPrefix(prefix) }
             let pool = matched.isEmpty ? all : matched
-            let exact = prefix.isEmpty ? [] : pool.filter { $0.entry.code == prefix }
+            let exact = prefix.isEmpty ? [] : pool.filter { $0.code == prefix }
             let preferred = exact.isEmpty ? pool : exact
-            return preferred.first { !$0.entry.note.isEmpty }?.entry.note ?? ""
+            return preferred.first { !$0.note.isEmpty }?.note ?? ""
         }
     }
 
@@ -174,6 +193,7 @@ final class DictLexiconIndex {
     func match(text: String, preedit: String) -> (hits: [DictLexiconHit], otherCodes: [String]) {
         lock.lock()
         defer { lock.unlock() }
+        guard lookupHolds > 0 else { return ([], []) }
         reloadIfNeeded()
         let prefix = preedit.lowercased().filter { $0.isLetter }
         let all = (byText[text] ?? []).filter { prefix.isEmpty || $0.entry.code.hasPrefix(prefix) }
@@ -294,45 +314,18 @@ final class DictLexiconIndex {
         return compact.range(of: #"^z[a-z]*'?$"#, options: .regularExpression) != nil
     }
 
-    // 反查输入的是拼音，不能拿来对五笔码；词组没有对应五笔码时留空，不按拆字规则现造。
-    private func displayCodeUnlocked(text: String, prefix: String, reverse: Bool, showFull: Bool) -> String {
-        let all = byText[text] ?? []
-        if reverse {
-            guard text.count == 1 else { return "" }
-            return all.max { $0.entry.code.count < $1.entry.code.count }?.entry.code ?? ""
-        }
-        let matched = all.filter { prefix.isEmpty || $0.entry.code.hasPrefix(prefix) }
-        guard let code = matched.min(by: { a, b in
-            if a.entry.code.count != b.entry.code.count {
-                return a.entry.code.count < b.entry.code.count
-            }
-            return (a.entry.weight ?? 0) > (b.entry.weight ?? 0)
-        })?.entry.code, code.hasPrefix(prefix) else { return "" }
-        // 补码时已经打过的字母不再重复显示。反查输入的是拼音，单字始终给全码。
-        if showFull || prefix.isEmpty { return code }
-        return String(code.dropFirst(prefix.count))
-    }
-
     private func invalidateUnlocked() {
         stamp = ""
         byCode = [:]
         byText = [:]
+        noteStamp = ""
+        notesByText = [:]
     }
 
     // MARK: - 索引
 
     private func reloadIfNeeded() {
-        let dir = RimeResourceDeployer.resolveUserDataURL()
-        let mainURL = dir.appendingPathComponent(WubiDictEncoder.selectedMainDictName)
-        let mainStamp = Self.fileStamp(mainURL)
-        let files: [URL]
-        if mainStamp == cachedMainStamp {
-            files = cachedLexiconFiles
-        } else {
-            files = lexiconFiles(mainURL: mainURL, dir: dir)
-            cachedLexiconFiles = files
-            cachedMainStamp = mainStamp
-        }
+        let files = currentFiles()
         let next = files.map(Self.fileStamp).joined(separator: "\n")
         guard next != stamp else { return }
         var codes: [String: [DictLexiconHit]] = [:]
@@ -343,6 +336,44 @@ final class DictLexiconIndex {
         byCode = codes
         byText = texts
         stamp = next
+    }
+
+    // 有备注才留下。整份词条索引只在删词、调序、造词时建立。
+    private func reloadNotesIfNeeded() {
+        let files = currentFiles()
+        let next = files.map(Self.fileStamp).joined(separator: "\n")
+        guard next != noteStamp else { return }
+        var notes: [String: [NoteRef]] = [:]
+        for url in files {
+            for (text, refs) in collectNotes(from: url) {
+                notes[text, default: []].append(contentsOf: refs)
+            }
+        }
+        notesByText = notes
+        noteStamp = next
+    }
+
+    private func collectNotes(from url: URL) -> [String: [NoteRef]] {
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return [:] }
+        var notes: [String: [NoteRef]] = [:]
+        raw.enumerateLines { line, _ in
+            guard let entry = UserDictWriter.parseEntryLine(line), !entry.note.isEmpty else { return }
+            notes[entry.text, default: []].append(NoteRef(code: entry.code, note: entry.note))
+        }
+        return notes
+    }
+
+    private func currentFiles() -> [URL] {
+        let dir = RimeResourceDeployer.resolveUserDataURL()
+        let mainURL = dir.appendingPathComponent(WubiDictEncoder.selectedMainDictName)
+        let mainStamp = Self.fileStamp(mainURL)
+        if mainStamp == cachedMainStamp {
+            return cachedLexiconFiles
+        }
+        let files = lexiconFiles(mainURL: mainURL, dir: dir)
+        cachedLexiconFiles = files
+        cachedMainStamp = mainStamp
+        return files
     }
 
     private static func fileStamp(_ url: URL) -> String {

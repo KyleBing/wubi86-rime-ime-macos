@@ -71,8 +71,7 @@ translator:
   encode_commit_history: false          # 是否对已上屏词自动成词（仅 table_translator 有效）
   preedit_format:                       # 上屏码自定义
 #    - xform/.+//
-  comment_format:                       # 提示码自定义
-    - xform/.+//                        # 当前默认不提示编码，消除所有候选词后的提示码
+  # 未打完的编码由 librime 放进 comment，前面加 ~。不要再用 xform 清掉，否则界面只能自己把整份码表读进内存。
 
 
 # 简入繁出 通过 OpenCC 支持 github地址：https://github.com/BYVoid/OpenCC

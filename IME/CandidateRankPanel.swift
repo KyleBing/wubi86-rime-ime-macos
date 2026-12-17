@@ -18,6 +18,8 @@ final class CandidateRankPanel: NSObject, NSTableViewDataSource, NSTableViewDele
     private var preedit = ""
     private var onClosed: ((String) -> Void)?
     private var lookupGeneration = 0
+    // 窗口开着才留整份码表索引，关掉就放掉。
+    private var holdsLookup = false
     private var ready = false
     private var dirty = false
     private var touchedUserDict = false
@@ -61,6 +63,7 @@ final class CandidateRankPanel: NSObject, NSTableViewDataSource, NSTableViewDele
         finishing = false
         ready = false
         rows = []
+        holdLookup()
         lookupGeneration += 1
         let generation = lookupGeneration
         codeLabel.stringValue = preedit.isEmpty ? "—" : preedit
@@ -206,6 +209,19 @@ final class CandidateRankPanel: NSObject, NSTableViewDataSource, NSTableViewDele
         }
     }
 
+    // 和 beginLookup 成对。重复打开不会把引用计数加乱。
+    private func holdLookup() {
+        guard !holdsLookup else { return }
+        holdsLookup = true
+        DictLexiconIndex.shared.beginLookup()
+    }
+
+    private func dropLookup() {
+        guard holdsLookup else { return }
+        holdsLookup = false
+        DictLexiconIndex.shared.endLookup()
+    }
+
     // 改过的权重已经写进码表。这里重新编译，再把原来的编码交回去。
     private func finish() {
         guard !finishing else { return }
@@ -213,6 +229,7 @@ final class CandidateRankPanel: NSObject, NSTableViewDataSource, NSTableViewDele
         lookupGeneration += 1
         ready = false
         panel.orderOut(nil)
+        dropLookup()
         let code = preedit
         let shouldReload = dirty
         let syncUserDict = touchedUserDict

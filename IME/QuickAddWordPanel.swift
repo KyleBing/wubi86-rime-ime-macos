@@ -21,6 +21,8 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var groupIndexes: [Int] = []
     // 最近一次同编码查询结果，用来估算新词会排到第几位。
     private var sameCodeHits: [DictLexiconHit] = []
+    // 窗口开着才留整份码表索引，关掉就放掉。
+    private var holdsLookup = false
     // 最近一次上屏的词，短时间内打开造词窗时填进词条框。
     private static var lastCommittedWord = ""
     private static var lastCommittedAt: Date?
@@ -197,6 +199,8 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     func showPanel(prefill selectedText: String? = nil) {
+        // 同编码列表要查整份码表，关掉窗口再放掉。
+        holdLookup()
         // 标题栏图标在窗口显示后才稳定出现，弹出时再刷一次
         installTitleLogo()
         reloadGroups()
@@ -219,6 +223,23 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.installTitleLogo()
         }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        dropLookup()
+    }
+
+    // 和 beginLookup 成对。窗口没关又打开时不要重复持有。
+    private func holdLookup() {
+        guard !holdsLookup else { return }
+        holdsLookup = true
+        DictLexiconIndex.shared.beginLookup()
+    }
+
+    private func dropLookup() {
+        guard holdsLookup else { return }
+        holdsLookup = false
+        DictLexiconIndex.shared.endLookup()
     }
 
     private func build() {

@@ -61,9 +61,10 @@ jobs:
       - name: 读取版本
         id: version
         run: |
-          VERSION=$(grep -m1 -oE 'MARKETING_VERSION: "[0-9]+\.[0-9]+\.[0-9]+"' project.yml | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
-          if [ -z "$VERSION" ]; then
-            echo "project.yml 里读不到 MARKETING_VERSION"
+          # 允许 1.1.14-beta 这类预发布后缀，标签必须与整段版本一致
+          VERSION=$(grep -m1 -E 'MARKETING_VERSION: "' project.yml | sed -E 's/.*MARKETING_VERSION: "([^"]+)".*/\1/')
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "project.yml 里读不到合法的 MARKETING_VERSION（得到 ${VERSION:-空}）"
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -154,14 +155,22 @@ jobs:
           notes = open(os.environ["NOTES_FILE"], encoding="utf-8").read().strip()
           repo = os.environ["GITHUB_REPOSITORY"]
           asset = os.environ["ASSET_NAME"]
+          version = os.environ["VERSION"]
+          # 预发布不指向 latest，避免 beta 清单把人带到正式包
+          prerelease = any(mark in version.lower() for mark in ("-beta", "-rc", "-alpha", "-preview"))
+          ref = os.environ["GITHUB_REF_NAME"]
+          if prerelease:
+              download = f"https://github.com/{repo}/releases/download/{ref}/{asset}"
+          else:
+              download = f"https://github.com/{repo}/releases/latest/download/{asset}"
           manifest = {
               "schema": 1,
               "platform": "macos",
-              "channel": "stable",
-              "version": os.environ["VERSION"],
+              "channel": "beta" if prerelease else "stable",
+              "version": version,
               "build": int(os.environ["BUILD"] or 0),
               "published_at": datetime.date.today().isoformat(),
-              "download_url": f"https://github.com/{repo}/releases/latest/download/{asset}",
+              "download_url": download,
               "sha256": os.environ["HASH"],
               "size": int(os.environ["SIZE"]),
               "min_system": "13.0",
@@ -228,16 +237,29 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           TITLE="v${{ steps.version.outputs.version }}"
           VERSION="${{ steps.version.outputs.version }}"
+          # beta / rc 标成预发布，并且不要抢 latest，正式版下载地址保持不变
+          case "$VERSION" in
+            *-beta*|*-rc*|*-alpha*|*-preview*) PRE=1 ;;
+            *) PRE=0 ;;
+          esac
 
           FILES=("dist/${ASSET_NAME}" "dist/MeifengWubi-${VERSION}.dmg" "dist/update.json")
           [ -f dist/appcast.xml ] && FILES+=("dist/appcast.xml")
           for f in dist/*.delta; do [ -e "$f" ] && FILES+=("$f"); done
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md --latest
+            if [ "$PRE" = 1 ]; then
+              gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md --prerelease --latest=false
+            else
+              gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md --latest
+            fi
             gh release upload "$TAG" "${FILES[@]}" --clobber
           else
-            gh release create "$TAG" "${FILES[@]}" --title "$TITLE" --notes-file release-notes.md --latest
+            if [ "$PRE" = 1 ]; then
+              gh release create "$TAG" "${FILES[@]}" --title "$TITLE" --notes-file release-notes.md --prerelease --latest=false
+            else
+              gh release create "$TAG" "${FILES[@]}" --title "$TITLE" --notes-file release-notes.md --latest
+            fi
           fi
           echo "已发布：https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
           echo "固定下载：https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${ASSET_NAME}"

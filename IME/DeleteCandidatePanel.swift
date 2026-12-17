@@ -24,6 +24,8 @@ final class DeleteCandidatePanel: NSObject, NSWindowDelegate {
     private var preedit = ""
     private var onDeleted: ((String) -> Void)?
     private var lookupGeneration = 0
+    // 窗口开着才留整份码表索引，关掉就放掉。
+    private var holdsLookup = false
 
     var isOpen: Bool { panel.isVisible }
 
@@ -48,6 +50,7 @@ final class DeleteCandidatePanel: NSObject, NSWindowDelegate {
     func present(candidate: String, preedit: String, onDeleted: @escaping (String) -> Void) {
         self.preedit = preedit
         self.onDeleted = onDeleted
+        holdLookup()
         lookupGeneration += 1
         let generation = lookupGeneration
         sourceHits = []
@@ -187,8 +190,27 @@ final class DeleteCandidatePanel: NSObject, NSWindowDelegate {
         closePanel()
     }
 
+    func windowWillClose(_ notification: Notification) {
+        lookupGeneration += 1
+        dropLookup()
+    }
+
     private func closePanel() {
         panel.orderOut(nil)
+        dropLookup()
+    }
+
+    // 和 beginLookup 成对。重复调用不会把引用计数加乱。
+    private func holdLookup() {
+        guard !holdsLookup else { return }
+        holdsLookup = true
+        DictLexiconIndex.shared.beginLookup()
+    }
+
+    private func dropLookup() {
+        guard holdsLookup else { return }
+        holdsLookup = false
+        DictLexiconIndex.shared.endLookup()
     }
 
     // 用户词优先于扩展、Hamster 和主词库，方便先删自己加的那条。
