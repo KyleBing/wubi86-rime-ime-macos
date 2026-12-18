@@ -4,44 +4,70 @@ import Carbon
 /// IMK 经常收不到 flagsChanged。全局监听只在 IMK 没接到同一下时补上，不做防抖。
 enum ShiftTapMonitor {
     private static var monitor: Any?
-    private static var meifengSelected = false
-    // IMK 刚处理过同一下，全局监听立刻跳过，不是给用户防抖。
-    static var imkHandledAt: TimeInterval = 0
+    private(set) static var meifengSelected = false
+    private static let notificationTarget = InputSourceObserver()
 
     static func install() {
         guard monitor == nil else { return }
         refreshSelected()
+        // 后台输入法进程默认会合并或挂起分布式通知，必须立即投递，避免切回玫枫后缓存长期停在 false。
         DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            notificationTarget,
+            selector: #selector(InputSourceObserver.inputSourceChanged),
+            name: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
             object: nil,
-            queue: .main
-        ) { _ in
-            refreshSelected()
-        }
+            suspensionBehavior: .deliverImmediately
+        )
         monitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { event in
-            guard meifengSelected else { return }
-            let now = ProcessInfo.processInfo.systemUptime
-            if now - imkHandledAt < 0.03 { return }
-            let run = { MeifengInputController.applyShiftFlags(event) }
+            let run = {
+                guard isMeifengActiveOrSelected() else { return }
+                MeifengInputController.applyShiftFlags(event, source: .globalMonitor)
+            }
             if Thread.isMainThread {
                 run()
             } else {
-                DispatchQueue.main.sync(execute: run)
+                DispatchQueue.main.async(execute: run)
             }
         }
+        if monitor == nil {
+            IMEAppDelegate.appendLaunchLog("ShiftTapMonitor: addGlobalMonitorForEvents returned nil")
+        }
     }
 
-    static func noteIMKFlagsChanged() {
-        imkHandledAt = ProcessInfo.processInfo.systemUptime
+    static func refreshSelected() {
+        meifengSelected = isSelectedInTIS()
     }
 
-    private static func refreshSelected() {
+    private static func isMeifengActiveOrSelected() -> Bool {
+        if MeifengInputController.hasActiveServer {
+            return true
+        }
+        refreshSelected()
+        return meifengSelected
+    }
+
+    private static func isSelectedInTIS() -> Bool {
         let source = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
         guard let ptr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
-            meifengSelected = false
-            return
+            return false
         }
         let id = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
-        meifengSelected = id.hasPrefix("cn.kylebing.inputmethod.meifengwubi")
+        return id.hasPrefix("cn.kylebing.inputmethod.meifengwubi")
+    }
+}
+
+private final class InputSourceObserver: NSObject {
+    @objc func inputSourceChanged() {
+        let run = {
+            ShiftTapMonitor.refreshSelected()
+            if !ShiftTapMonitor.meifengSelected {
+                MeifengInputController.noteInputSourceInactive()
+            }
+        }
+        if Thread.isMainThread {
+            run()
+        } else {
+            DispatchQueue.main.async(execute: run)
+        }
     }
 }

@@ -11,7 +11,14 @@ enum IMEChrome {
 /// 玫枫五笔 IMK 控制器：inline preedit + 非激活候选条
 @objc(MeifengInputController)
 final class MeifengInputController: IMKInputController {
+    enum ShiftEventSource: String {
+        case imk
+        case globalMonitor
+    }
+
     private static weak var activeController: MeifengInputController?
+    private static var serverActive = false
+    static var hasActiveServer: Bool { serverActive && activeController != nil }
     // 全进程共用。每个输入框都有一个控制器，不能各建一套窗口。
     private var panel: CandidatePanelController { IMEChrome.candidates }
     private var modeHint: ModeHintController { IMEChrome.modeHint }
@@ -26,17 +33,14 @@ final class MeifengInputController: IMKInputController {
     private var caretHintToken = 0
     // 这段时间内系统清浮层时，保留刚出现的中/英提示。
     private var caretHintArmedUntil: Date?
-    // 粘性挂进程上：IMK 和全局监听可能各收一半按下/抬起。
+    // 粘性与去重状态挂进程上：IMK 和全局监听可能各收一半或乱序收到同一按下/抬起。
+    private static var shiftIsDown = false
     private static var shiftIsSticky = false
     private static var sawOtherKeyWithShift = false
-    private var shiftIsSticky: Bool {
-        get { Self.shiftIsSticky }
-        set { Self.shiftIsSticky = newValue }
-    }
-    private var sawOtherKeyWithShift: Bool {
-        get { Self.sawOtherKeyWithShift }
-        set { Self.sawOtherKeyWithShift = newValue }
-    }
+    private static var lastFlagsTimestamp: TimeInterval = 0
+    private static var lastFlagsKeyCode: UInt16 = 0
+    private static var lastFlagsShiftDown = false
+    private static var lastShiftDownTimestamp: TimeInterval = 0
     // 大写锁定状态；提示里大写优先于中英
     private var capsLockOn = false
     // 预置候选（date / time）由输入法自行分页，记录当前页与所属编码。
@@ -107,6 +111,8 @@ final class MeifengInputController: IMKInputController {
         super.activateServer(sender)
         currentClient = (sender as? IMKTextInput) ?? (client() as? IMKTextInput)
         Self.activeController = self
+        Self.serverActive = true
+        ShiftTapMonitor.refreshSelected()
         RimeSession.shared.prepareInBackground()
         let busy = RimeSession.shared.menuExplanation
         log("activateServer rime=\(busy ?? "ready") ascii=\(asciiMode) client=\(currentClient != nil)")
@@ -128,6 +134,9 @@ final class MeifengInputController: IMKInputController {
         quotePair.reset()
         // 新输入框可能已经激活并画出提示，这里不能把那一套收掉。
         hideSharedChrome()
+        if Self.activeController === self {
+            Self.serverActive = false
+        }
         if !IMEHostWorkarounds.skipsClientTeardown() {
             clearMarkedText()
         }
@@ -167,18 +176,17 @@ final class MeifengInputController: IMKInputController {
         handlingKeyRepeat = event.isARepeat
 
         if event.type == .flagsChanged {
-            // 删除确认框开着时，Shift 不要切成英文。
-            if DeleteCandidatePanel.shared.isOpen || CandidateRankPanel.shared.isOpen {
+            let toggled = Self.applyShiftFlags(event, source: .imk)
+            // 删除确认框、排序框、造词框开着时吞掉 flagsChanged，不切换中英。
+            if DeleteCandidatePanel.shared.isOpen
+                || CandidateRankPanel.shared.isOpen
+                || QuickAddWordPanel.shared.isOpen {
                 return true
             }
-            // 造词框里的 Shift 用来选字，不要当成中英切换
-            if QuickAddWordPanel.shared.isOpen {
-                return true
-            }
-            ShiftTapMonitor.noteIMKFlagsChanged()
-            return handleFlagsChanged(event)
+            return toggled
         }
         guard event.type == .keyDown else { return false }
+        Self.syncShiftFromKeyDown(event)
         if DeleteCandidatePanel.shared.isOpen {
             return DeleteCandidatePanel.shared.handleKey(event)
         }
@@ -187,10 +195,6 @@ final class MeifengInputController: IMKInputController {
         }
         // 开始输入后收起模式提示，避免盖住编码或候选。
         modeHint.hide()
-
-        if event.modifierFlags.contains(.shift) {
-            sawOtherKeyWithShift = true
-        }
 
         if let editing = QuickAddWordPanel.shared.claimEditingKey(event) {
             // 造词框自己吃掉的键（移动光标、退格、编码框直输）打断「刚输入了数字」。
@@ -629,15 +633,61 @@ final class MeifengInputController: IMKInputController {
         specialPage = 0
     }
 
-    private func handleFlagsChanged(_ event: NSEvent) -> Bool {
-        Self.applyShiftFlags(event)
+    static func noteInputSourceInactive() {
+        serverActive = false
+        resetShiftState()
     }
 
-    // IMK 与全局监听共用。松手立刻切，无防抖。
+    private static func resetShiftState() {
+        shiftIsDown = false
+        shiftIsSticky = false
+        sawOtherKeyWithShift = false
+    }
+
+    private static func syncShiftFromKeyDown(_ event: NSEvent) {
+        let ts = event.timestamp
+        if event.modifierFlags.contains(.shift) {
+            if ts == 0 || ts >= lastShiftDownTimestamp {
+                sawOtherKeyWithShift = true
+            }
+        } else if shiftIsDown, ts == 0 || ts > lastShiftDownTimestamp {
+            // 仅当按键晚于最近一次 Shift 按下时才复位，避免晚到的普通键打断刚按下的 Shift。
+            resetShiftState()
+        }
+    }
+
+    // IMK 与全局监听共用。按事件硬件时间戳去重并忽略乱序旧事件；松手立刻切，无防抖。
     @discardableResult
-    static func applyShiftFlags(_ event: NSEvent) -> Bool {
-        let controller = activeController
+    static func applyShiftFlags(_ event: NSEvent, source: ShiftEventSource) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let shiftDown = flags.contains(.shift)
+        let ts = event.timestamp
+        let keyCode = event.keyCode
+        let now = ProcessInfo.processInfo.systemUptime
+        let hasValidTimestamp = ts > 0 && ts <= now + 5.0
+
+        if hasValidTimestamp {
+            if ts < lastFlagsTimestamp {
+                return false
+            }
+            if ts == lastFlagsTimestamp, keyCode == lastFlagsKeyCode, shiftDown == lastFlagsShiftDown {
+                return false
+            }
+            lastFlagsTimestamp = ts
+            lastFlagsKeyCode = keyCode
+            lastFlagsShiftDown = shiftDown
+        }
+
+        if DeleteCandidatePanel.shared.isOpen
+            || CandidateRankPanel.shared.isOpen
+            || QuickAddWordPanel.shared.isOpen {
+            shiftIsDown = shiftDown
+            shiftIsSticky = false
+            sawOtherKeyWithShift = false
+            return false
+        }
+
+        let controller = activeController
         let caps = flags.contains(.capsLock)
         if let controller, caps != controller.capsLockOn {
             controller.capsLockOn = caps
@@ -647,16 +697,34 @@ final class MeifengInputController: IMKInputController {
                 caretRect: controller.insertionCaretRect()
             )
         }
-        let shiftDown = flags.contains(.shift)
+
+        let otherMods = flags.intersection([.command, .control, .option])
+        let wasShiftDown = shiftIsDown
+        shiftIsDown = shiftDown
+
         if shiftDown {
-            sawOtherKeyWithShift = false
-            shiftIsSticky = true
+            if !otherMods.isEmpty {
+                sawOtherKeyWithShift = true
+                shiftIsSticky = false
+            } else if !wasShiftDown {
+                // 只在纯 Shift 的按下边沿臂卫；按住期间的重复/伴随修饰事件不清空 sawOtherKeyWithShift。
+                sawOtherKeyWithShift = false
+                shiftIsSticky = true
+                if hasValidTimestamp {
+                    lastShiftDownTimestamp = ts
+                }
+            }
             return false
         }
-        if shiftIsSticky, !sawOtherKeyWithShift {
-            sharedAsciiMode.toggle()
-            shiftIsSticky = false
-            guard let controller else { return true }
+
+        let shouldToggle = wasShiftDown && shiftIsSticky && !sawOtherKeyWithShift
+        shiftIsSticky = false
+        sawOtherKeyWithShift = false
+        guard shouldToggle else { return false }
+
+        sharedAsciiMode.toggle()
+        if let controller {
+            controller.log("shift toggle ascii=\(sharedAsciiMode) source=\(source.rawValue)")
             let caret = controller.insertionCaretRect()
             if controller.asciiMode {
                 controller.commitOrClearPending(forceCommitRaw: true)
@@ -668,10 +736,10 @@ final class MeifengInputController: IMKInputController {
                 capsLock: controller.capsLockOn,
                 caretRect: caret
             )
-            return true
+        } else {
+            IMEAppDelegate.appendLaunchLog("shift toggle ascii=\(sharedAsciiMode) source=\(source.rawValue) noController")
         }
-        shiftIsSticky = false
-        return false
+        return true
     }
 
     // 空码清空、四码唯一都只在打满四码时发生，共用一次上下文。
@@ -1171,6 +1239,7 @@ final class MeifengInputController: IMKInputController {
         let ptr = TISGetInputSourceProperty(current, kTISPropertyBundleID)
         let currentId = ptr.map { Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String }
         if currentId != bundleId {
+            Self.noteInputSourceInactive()
             caretHintToken += 1
             caretHintArmedUntil = nil
             commitOrClearPending(forceCommitRaw: true)
