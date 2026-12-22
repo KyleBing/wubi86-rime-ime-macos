@@ -173,7 +173,8 @@ final class MeifengInputController: IMKInputController {
         defer { if passToClient { noteKeyPassedToClient(event) } }
         currentClient = (sender as? IMKTextInput) ?? currentClient
         Self.activeController = self
-        handlingKeyRepeat = event.isARepeat
+        // isARepeat 只对 keyDown / keyUp 有效。flagsChanged 上读会触发 NSEvent 断言。
+        handlingKeyRepeat = false
 
         if event.type == .flagsChanged {
             let toggled = Self.applyShiftFlags(event, source: .imk)
@@ -186,6 +187,7 @@ final class MeifengInputController: IMKInputController {
             return toggled
         }
         guard event.type == .keyDown else { return false }
+        handlingKeyRepeat = event.isARepeat
         Self.syncShiftFromKeyDown(event)
         if DeleteCandidatePanel.shared.isOpen {
             return DeleteCandidatePanel.shared.handleKey(event)

@@ -193,12 +193,21 @@ enum UserDictWriter {
         } else {
             weight = nil
         }
-        // 第四列及之后是备注（对齐码表助手 word.note）
-        let note = parts.count >= 4
-            ? parts[3...].joined(separator: "\t")
+        // 第四列是备注。扩展词库第五列是线上 id，不当备注。
+        // 空格分隔的旧行仍把第四段之后拼回备注。
+        let note: String
+        if parts.count < 4 {
+            note = ""
+        } else if line.contains("\t") {
+            note = parts[3]
                 .replacingOccurrences(of: "\r", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            : ""
+        } else {
+            note = parts[3...]
+                .joined(separator: " ")
+                .replacingOccurrences(of: "\r", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let firstLooksLikeCode = text.unicodeScalars.allSatisfy {
             CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0)
         }

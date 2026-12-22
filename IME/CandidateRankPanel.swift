@@ -563,6 +563,66 @@ enum CandidateRankWeight {
     static func index(for weight: Int, among others: [Int]) -> Int {
         others.filter { $0 > weight }.count
     }
+
+    // 新词插到 index（0 最前）。weights 需已按权重从高到低排好。
+    // 优先和上面那条差一个幅度；空隙更小时只差 1，避免跨过它。
+    // 权重相同的旧词会排在新词前面，点进并列中间时落到这一组后面。
+    static func inserted(at index: Int, among weights: [Int], step: Int) -> Int {
+        let step = max(step, 1)
+        guard !weights.isEmpty else { return 0 }
+        var index = min(max(0, index), weights.count)
+        if index > 0, index < weights.count, weights[index - 1] == weights[index] {
+            let tie = weights[index]
+            while index < weights.count, weights[index] == tie {
+                index += 1
+            }
+        }
+        if index == 0 {
+            return offset(weights[0], by: step)
+        }
+        if index >= weights.count {
+            return offset(weights[weights.count - 1], by: -step)
+        }
+        let above = weights[index - 1]
+        let gap = offset(above, by: -step)
+        if gap > weights[index] {
+            return gap
+        }
+        return offset(above, by: -1)
+    }
+
+    private static func offset(_ base: Int, by delta: Int) -> Int {
+        let (value, overflow) = base.addingReportingOverflow(delta)
+        if overflow { return delta > 0 ? Int.max : Int.min }
+        return value
+    }
+}
+
+// 同码词里的一条。权重空列按 0，和排序、造词名次同一套。
+struct SameCodePeer {
+    var text: String
+    var weight: Int
+    var hit: DictLexiconHit
+}
+
+enum SameCodePeers {
+    // 用户词里同词同码会在保存时被换掉，不算进占位。结果按权重从高到低排好。
+    static func make(from hits: [DictLexiconHit], replacing text: String) -> [SameCodePeer] {
+        let word = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return hits.compactMap { hit in
+            if !word.isEmpty,
+               hit.entry.text == word,
+               hit.fileURL.lastPathComponent == "wubi86_jidian_user.dict.yaml" {
+                return nil
+            }
+            return SameCodePeer(text: hit.entry.text, weight: hit.entry.weight ?? 0, hit: hit)
+        }
+        .sorted { a, b in
+            if a.weight != b.weight { return a.weight > b.weight }
+            if a.hit.sourceTitle != b.hit.sourceTitle { return a.hit.sourceTitle < b.hit.sourceTitle }
+            return a.text < b.text
+        }
+    }
 }
 
 private struct RankRow {

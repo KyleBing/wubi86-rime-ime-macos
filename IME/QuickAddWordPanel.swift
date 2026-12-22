@@ -8,30 +8,42 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private let panel: NSPanel
     private let wordField = NSTextField(string: "")
     private let codeField = NSTextField(string: "")
-    private let weightField = NSTextField(string: "")
-    private let groupPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let stepControl = NSSegmentedControl(labels: ["5", "10"], trackingMode: .selectOne, target: nil, action: nil)
+    private let placementLabel = NSTextField(labelWithString: "")
+    private let groupBoard = QuickAddGroupBoard()
+    private let groupScroll = NSScrollView()
     private let addButton = NSButton(title: "添加", target: nil, action: nil)
     private let addCloseButton = NSButton(title: "添加并关闭", target: nil, action: nil)
-    private let placementLabel = NSTextField(labelWithString: "")
     private let status = NSTextField(wrappingLabelWithString: "")
-    private let sameCodeView = NSTextView()
+    private let sameCodeBoard = QuickAddSameCodeBoard()
+    private let sameCodeEmpty = NSTextField(labelWithString: "")
     private let sameCodeScroll = NSScrollView()
     private let sameCodeTitle = NSTextField(labelWithString: "同编码词条")
     private let root = NSStackView()
-    private var groupIndexes: [Int] = []
-    // 最近一次同编码查询结果，用来估算新词会排到第几位。
-    private var sameCodeHits: [DictLexiconHit] = []
+    private var groupTitles: [String] = []
+    private var selectedGroupIndex = 0
+    // 当前编码下已有的同码词，按权重从高到低。
+    private var peers: [SameCodePeer] = []
+    // 新词想插到同码词的哪一位。0 最前，peers.count 最后。
+    private var insertIndex = 0
+    private var lookupPending = false
+    private var step = UserDefaults.standard.integer(forKey: Keys.step) == 10 ? 10 : 5
     // 窗口开着才留整份码表索引，关掉就放掉。
     private var holdsLookup = false
     // 最近一次上屏的词，短时间内打开造词窗时填进词条框。
     private static var lastCommittedWord = ""
     private static var lastCommittedAt: Date?
-    // 内容区宽度；高度按控件贴合，不预留底部空白
-    private let contentWidth: CGFloat = 440
+    private let contentWidth: CGFloat = 500
+    private var groupScrollHeight: NSLayoutConstraint?
+    private var sameCodeScrollHeight: NSLayoutConstraint?
+
+    private enum Keys {
+        static let step = "candidate.rankWeightStep"
+    }
 
     private override init() {
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 440, height: 120),
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 120),
             styleMask: [.titled, .closable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -69,7 +81,7 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         panel.isVisible && (panel.isKeyWindow || panel.firstResponder is NSTextView)
     }
 
-    // 词条框需要走 Rime 组字；编码和权重框仍直接接收 ASCII。
+    // 词条框需要走 Rime 组字；编码框仍直接接收 ASCII。
     var acceptsComposedText: Bool {
         panel.isVisible && focusedTextField() === wordField
     }
@@ -173,12 +185,11 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         guard let editor = panel.firstResponder as? NSTextView else { return nil }
         if editor === wordField.currentEditor() { return wordField }
         if editor === codeField.currentEditor() { return codeField }
-        if editor === weightField.currentEditor() { return weightField }
         return nil
     }
 
     private func focusNextField(shift: Bool) {
-        let fields = [wordField, codeField, weightField]
+        let fields = [wordField, codeField]
         let current = focusedTextField() ?? wordField
         let index = fields.firstIndex(where: { $0 === current }) ?? 0
         let next = shift ? (index + fields.count - 1) % fields.count : (index + 1) % fields.count
@@ -204,6 +215,9 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         // 标题栏图标在窗口显示后才稳定出现，弹出时再刷一次
         installTitleLogo()
         reloadGroups()
+        step = UserDefaults.standard.integer(forKey: Keys.step) == 10 ? 10 : 5
+        stepControl.selectedSegment = step == 10 ? 1 : 0
+        insertIndex = 0
         // 优先使用快捷键触发时读取到的完整选区；不支持读取选区的应用再回退到最近上屏内容。
         let prefill = selectedText ?? Self.recentCommittedWord() ?? ""
         wordField.stringValue = prefill
@@ -213,15 +227,21 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             codeField.stringValue = WubiDictEncoder.encode(word: prefill)
         }
         refreshSameCode()
-        weightField.stringValue = ""
         setStatus("", color: .secondaryLabelColor)
+        panel.layoutIfNeeded()
+        reloadGroups()
+        rebuildSameCodeChips()
         panel.center()
         // 不调用 activate。输入法进程一旦变成前台，别的软件就挂不上状态栏菜单。
         panel.orderFrontRegardless()
         panel.makeKey()
         panel.makeFirstResponder(wordField)
         DispatchQueue.main.async { [weak self] in
-            self?.installTitleLogo()
+            guard let self else { return }
+            self.installTitleLogo()
+            // 窗口刚显示时滚动区才有真实宽度，再按这个宽度排一次方块。
+            self.reloadGroups()
+            self.rebuildSameCodeChips()
         }
     }
 
@@ -249,18 +269,33 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         codeField.placeholderString = "自动生成，可修改"
         codeField.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
         codeField.delegate = self
-        weightField.placeholderString = "可空"
-        weightField.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
-        weightField.delegate = self
-        weightField.cell?.isScrollable = true
         // 允许选择、复制；长词条可在框内滚动
-        for field in [wordField, codeField, weightField] {
+        for field in [wordField, codeField] {
             field.isEditable = true
             field.isSelectable = true
             field.cell?.isScrollable = true
         }
-        groupPopup.controlSize = .regular
-        groupPopup.font = .systemFont(ofSize: 13)
+
+        stepControl.segmentDistribution = .fillEqually
+        stepControl.selectedSegment = step == 10 ? 1 : 0
+        stepControl.target = self
+        stepControl.action = #selector(stepChanged)
+        stepControl.setContentHuggingPriority(.required, for: .horizontal)
+        stepControl.toolTip = "新词相对旁边同码词增减的权重"
+        placementLabel.font = .systemFont(ofSize: 12)
+        placementLabel.textColor = .secondaryLabelColor
+        placementLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        groupBoard.onSelect = { [weak self] index in
+            self?.selectGroup(index)
+        }
+        groupScroll.documentView = groupBoard
+        groupScroll.hasVerticalScroller = true
+        groupScroll.autohidesScrollers = true
+        groupScroll.borderType = .noBorder
+        groupScroll.drawsBackground = false
+        groupScroll.verticalScrollElasticity = .automatic
+        groupScroll.translatesAutoresizingMaskIntoConstraints = false
 
         addButton.target = self
         addButton.action = #selector(addWord)
@@ -281,22 +316,29 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         status.setContentHuggingPriority(.required, for: .vertical)
 
         sameCodeTitle.font = .systemFont(ofSize: 12, weight: .medium)
-        sameCodeView.isEditable = false
-        sameCodeView.isSelectable = true
-        sameCodeView.drawsBackground = false
-        sameCodeView.textContainerInset = NSSize(width: 4, height: 4)
-        sameCodeView.configureAsLexiconTable()
-        sameCodeScroll.documentView = sameCodeView
+        sameCodeEmpty.font = .systemFont(ofSize: 12)
+        sameCodeEmpty.textColor = .secondaryLabelColor
+        sameCodeEmpty.isHidden = true
+        sameCodeEmpty.setContentCompressionResistancePriority(.required, for: .vertical)
+        sameCodeEmpty.setContentHuggingPriority(.required, for: .vertical)
+        sameCodeBoard.onChooseInsertIndex = { [weak self] index in
+            self?.chooseInsertIndex(index)
+        }
+        sameCodeBoard.onPreviewInsertIndex = { [weak self] index in
+            guard let self else { return }
+            self.insertIndex = index
+            self.updatePlacementHint()
+        }
+        sameCodeScroll.documentView = sameCodeBoard
         sameCodeScroll.hasVerticalScroller = true
-        sameCodeScroll.hasHorizontalScroller = true
         sameCodeScroll.autohidesScrollers = true
         sameCodeScroll.borderType = .bezelBorder
         sameCodeScroll.drawsBackground = false
 
         let wordRow = labeled("词条", wordField)
         let codeRow = labeled("编码", codeField)
-        let weightRow = labeled("权重", weightControls(), alignment: .top)
-        let groupRow = labeled("分组", groupPopup)
+        let weightRow = labeled("幅度", weightControls())
+        let groupRow = labeled("分组", groupScroll, alignment: .top)
         let form = NSStackView(views: [wordRow, codeRow, weightRow, groupRow])
         form.orientation = .vertical
         form.alignment = .leading
@@ -315,10 +357,13 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         root.alignment = .leading
         root.spacing = 8
         root.edgeInsets = NSEdgeInsets(top: 10, left: 0, bottom: 10, right: 0)
+        root.setContentHuggingPriority(.required, for: .vertical)
+        root.setContentCompressionResistancePriority(.required, for: .vertical)
         // 没提示时不占位，窗口只包住表单和底栏。
         root.detachesHiddenViews = true
         root.addArrangedSubview(form)
         root.addArrangedSubview(sameCodeTitle)
+        root.addArrangedSubview(sameCodeEmpty)
         root.addArrangedSubview(sameCodeScroll)
         root.addArrangedSubview(status)
         root.addArrangedSubview(footer)
@@ -326,6 +371,10 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         panel.contentView = NSView()
         panel.contentView?.addSubview(root)
         guard let content = panel.contentView else { return }
+        let groupHeight = groupScroll.heightAnchor.constraint(equalToConstant: 32)
+        let sameHeight = sameCodeScroll.heightAnchor.constraint(equalToConstant: 72)
+        groupScrollHeight = groupHeight
+        sameCodeScrollHeight = sameHeight
         NSLayoutConstraint.activate([
             root.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             root.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
@@ -333,8 +382,9 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
             form.widthAnchor.constraint(equalTo: root.widthAnchor),
             sameCodeTitle.widthAnchor.constraint(equalTo: form.widthAnchor),
+            sameCodeEmpty.widthAnchor.constraint(equalTo: form.widthAnchor),
             sameCodeScroll.widthAnchor.constraint(equalTo: form.widthAnchor),
-            sameCodeScroll.heightAnchor.constraint(equalToConstant: 140),
+            sameHeight,
             footer.widthAnchor.constraint(equalTo: form.widthAnchor),
             leadingSpacer.widthAnchor.constraint(equalTo: trailingSpacer.widthAnchor),
             wordRow.widthAnchor.constraint(equalTo: form.widthAnchor),
@@ -342,7 +392,8 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             weightRow.widthAnchor.constraint(equalTo: form.widthAnchor),
             groupRow.widthAnchor.constraint(equalTo: form.widthAnchor),
             codeField.widthAnchor.constraint(equalTo: wordField.widthAnchor),
-            groupPopup.widthAnchor.constraint(equalTo: wordField.widthAnchor),
+            groupScroll.widthAnchor.constraint(equalTo: wordField.widthAnchor),
+            groupHeight,
             addButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 72),
             addCloseButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 96)
         ])
@@ -387,23 +438,27 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         return BrandIcon.settingsImage()
     }
 
-    // 按当前控件高度收缩内容区，顶部保持不动。
+    // 按内容需要的高度收缩或撑开。窗口偏矮时 bounds 会被裁成当前高度，所以用 fittingSize。
     private func fitPanel(anchorTop: Bool) {
         guard panel.contentView != nil else { return }
         let oldMaxY = panel.frame.maxY
         panel.layoutIfNeeded()
         root.layoutSubtreeIfNeeded()
-        // 根栈没有被拉满到窗口底部，布局后的高度就是内容高度。
-        var height = ceil(root.bounds.height)
+        var height = ceil(root.fittingSize.height)
         if height < 1 {
-            height = ceil(root.fittingSize.height)
+            height = ceil(root.bounds.height)
         }
         guard height > 1 else { return }
-        panel.setContentSize(NSSize(width: contentWidth, height: height))
+        // 已经一样高就不要反复 setContentSize，避免布局来回抖。
+        if abs(panel.contentView!.bounds.height - height) > 0.5 {
+            panel.setContentSize(NSSize(width: contentWidth, height: height))
+        }
         guard anchorTop, panel.isVisible else { return }
         var frame = panel.frame
         frame.origin.y += oldMaxY - frame.maxY
-        panel.setFrame(frame, display: true)
+        if abs(frame.origin.y - panel.frame.origin.y) > 0.5 || abs(frame.height - panel.frame.height) > 0.5 {
+            panel.setFrame(frame, display: true)
+        }
     }
 
     private func setStatus(_ message: String, color: NSColor) {
@@ -415,15 +470,32 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     private func reloadGroups() {
         let document = UserDictWriter.loadActiveDocument()
-        groupPopup.removeAllItems()
-        groupIndexes = []
         let groups = document.groups.isEmpty ? [UserDictGroup(name: "")] : document.groups
-        for (index, group) in groups.enumerated() {
-            groupPopup.addItem(withTitle: group.displayName)
-            groupIndexes.append(index)
-        }
-        let selected = min(QuickAddPrefs.selectedGroupIndex, max(0, groupPopup.numberOfItems - 1))
-        groupPopup.selectItem(at: selected)
+        selectedGroupIndex = min(QuickAddPrefs.selectedGroupIndex, max(0, groups.count - 1))
+        groupTitles = groups.map(\.displayName)
+        let width = max(groupScroll.contentView.bounds.width, contentWidth - 32 - 44)
+        groupBoard.reload(
+            titles: groupTitles,
+            selected: selectedGroupIndex,
+            width: width
+        )
+        let contentHeight = groupBoard.contentHeight
+        // 分组名按正常字号完整换行展示；组特别多时再在这块里滚动。
+        groupScrollHeight?.constant = min(max(contentHeight, 22), 188)
+        fitPanel(anchorTop: panel.isVisible)
+    }
+
+    private func selectGroup(_ index: Int) {
+        guard groupTitles.indices.contains(index) else { return }
+        selectedGroupIndex = index
+        groupBoard.setSelected(index)
+    }
+
+    @objc private func stepChanged() {
+        step = stepControl.selectedSegment == 1 ? 10 : 5
+        UserDefaults.standard.set(step, forKey: Keys.step)
+        rebuildSameCodeChips()
+        updatePlacementHint()
     }
 
     func control(
@@ -432,7 +504,7 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         doCommandBy commandSelector: Selector
     ) -> Bool {
         // 词条或编码里按回车，直接添加
-        if (control === wordField || control === codeField || control === weightField),
+        if (control === wordField || control === codeField),
            commandSelector == #selector(NSResponder.insertNewline(_:)) {
             _ = commitWord(closeAfter: false)
             return true
@@ -445,33 +517,50 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if field === wordField {
             let word = wordField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let encoded = WubiDictEncoder.encode(word: word)
+            let previous = codeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if !encoded.isEmpty {
                 codeField.stringValue = encoded
             }
-            refreshSameCode()
+            // 词条改了会重填编码。程序改编码框不会走编码框的变更回调，这里要重新查同码词。
+            if !encoded.isEmpty, encoded != previous {
+                refreshSameCode(resetInsert: true)
+            } else if lookupPending {
+                refreshSameCode(resetInsert: false)
+            } else {
+                rebuildSameCodeChips()
+                updatePlacementHint()
+                fitPanel(anchorTop: panel.isVisible)
+            }
         } else if field === codeField {
-            refreshSameCode()
-        } else if field === weightField {
-            updatePlacementHint()
+            refreshSameCode(resetInsert: true)
         }
     }
 
     // 按当前编码列出各词库里已有的同码词。
-    private func refreshSameCode() {
+    private func refreshSameCode(resetInsert: Bool = true) {
         let code = codeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let show = !code.isEmpty
         sameCodeTitle.isHidden = !show
+        sameCodeEmpty.isHidden = true
         sameCodeScroll.isHidden = !show
+        if resetInsert {
+            insertIndex = 0
+        }
         guard show else {
-            sameCodeHits = []
+            peers = []
+            lookupPending = false
+            sameCodeBoard.reload(peers: [], newText: "", insertIndex: 0, step: step, width: chipAreaWidth())
             updatePlacementHint()
             fitPanel(anchorTop: panel.isVisible)
             return
         }
-        sameCodeHits = []
-        updatePlacementHint()
+        lookupPending = true
+        peers = []
         sameCodeTitle.stringValue = "同编码词条"
-        sameCodeView.setLexiconTable(DictLexiconHit.message("正在查找…"))
+        sameCodeEmpty.stringValue = "正在查找…"
+        sameCodeEmpty.isHidden = false
+        sameCodeScroll.isHidden = true
+        updatePlacementHint()
         fitPanel(anchorTop: panel.isVisible)
         let requested = code
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -482,16 +571,56 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
                 guard current == requested else { return }
+                self.lookupPending = false
                 self.sameCodeHits = hits
-                self.sameCodeTitle.stringValue = hits.isEmpty ? "同编码词条" : "同编码词条（\(hits.count)）"
+                self.rebuildSameCodeChips()
                 self.updatePlacementHint()
-                let table = hits.isEmpty
-                    ? DictLexiconHit.message("当前词库里没有这个编码。")
-                    : DictLexiconHit.alignedTable(hits)
-                self.sameCodeView.setLexiconTable(table)
                 self.fitPanel(anchorTop: self.panel.isVisible)
             }
         }
+    }
+
+    // 暂存最近一次查询，词条变化时不用重新扫码表。
+    private var sameCodeHits: [DictLexiconHit] = []
+
+    private func chipAreaWidth() -> CGFloat {
+        max(sameCodeScroll.contentView.bounds.width, contentWidth - 32)
+    }
+
+    private func rebuildSameCodeChips() {
+        let word = wordField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        peers = SameCodePeers.make(from: sameCodeHits, replacing: word)
+        if insertIndex > peers.count {
+            insertIndex = peers.count
+        }
+        sameCodeTitle.isHidden = codeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if lookupPending {
+            sameCodeEmpty.stringValue = "正在查找…"
+            sameCodeEmpty.isHidden = false
+            sameCodeScroll.isHidden = true
+            fitPanel(anchorTop: panel.isVisible)
+            return
+        }
+        if peers.isEmpty {
+            sameCodeTitle.stringValue = "同编码词条"
+            sameCodeEmpty.stringValue = "当前词库里没有这个编码，保存时不写权重。"
+            sameCodeEmpty.isHidden = sameCodeTitle.isHidden
+            sameCodeScroll.isHidden = true
+            fitPanel(anchorTop: panel.isVisible)
+            return
+        }
+        sameCodeEmpty.isHidden = true
+        sameCodeScroll.isHidden = false
+        sameCodeTitle.stringValue = "同编码词条（\(peers.count)）· 拖动新词调整位置"
+        sameCodeBoard.reload(
+            peers: peers,
+            newText: word,
+            insertIndex: insertIndex,
+            step: step,
+            width: chipAreaWidth()
+        )
+        sameCodeScrollHeight?.constant = min(max(sameCodeBoard.contentHeight, 40), 148)
+        fitPanel(anchorTop: panel.isVisible)
     }
 
     @objc private func addWord() {
@@ -520,32 +649,27 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             )
             return false
         }
-        let popupIndex = groupPopup.indexOfSelectedItem
-        guard groupIndexes.indices.contains(popupIndex) else {
+        guard groupTitles.indices.contains(selectedGroupIndex) else {
             setStatus("请选择分组。", color: .systemOrange)
             return false
         }
-        let groupIndex = groupIndexes[popupIndex]
-        let weightText = weightField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let weight: Int?
-        if weightText.isEmpty {
-            weight = nil
-        } else if let value = Int(weightText) {
-            weight = value
-        } else {
-            setStatus("权重需为整数，或留空。", color: .systemOrange)
+        if lookupPending {
+            setStatus("正在查找同编码词，请稍后再添加。", color: .systemOrange)
             return false
         }
+        // 没有同码词就不写权重；有的话按拖到的名次和幅度计算。
+        let weight = computedWeight()
         do {
-            // 留空的权重不写进 yaml；有值才写出第三列。
             try UserDictWriter.addEntry(
                 UserDictEntry(code: code, text: text, weight: weight),
-                toGroupIndex: groupIndex
+                toGroupIndex: selectedGroupIndex
             )
-            QuickAddPrefs.selectedGroupIndex = groupIndex
+            QuickAddPrefs.selectedGroupIndex = selectedGroupIndex
             // 不要走 deployNow：它会 finalize 正在用的 librime，菜单还在但按键全部失效
             DictLexiconIndex.shared.invalidate()
-            let groupTitle = groupPopup.titleOfSelectedItem ?? "当前分组"
+            let groupTitle = groupTitles.indices.contains(selectedGroupIndex)
+                ? groupTitles[selectedGroupIndex]
+                : "当前分组"
             setStatus("已写入，正在重新加载词库…", color: .secondaryLabelColor)
             RimeSession.shared.reloadUserDictionaryInBackground { [weak self] reloaded in
                 guard let self else { return }
@@ -557,7 +681,7 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
                     self.setStatus("已添加到「\(groupTitle)」。", color: .secondaryLabelColor)
                     self.wordField.stringValue = ""
                     self.codeField.stringValue = ""
-                    self.weightField.stringValue = ""
+                    self.insertIndex = 0
                     self.refreshSameCode()
                     self.panel.makeFirstResponder(self.wordField)
                 } else {
@@ -571,72 +695,44 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         }
     }
 
-    // 按当前权重，这个词会排在同编码词的第几位。留空权重按 0。
+    // 没有同码词时不写权重；有的话按当前插入位置和幅度计算。
+    private func computedWeight() -> Int? {
+        let weights = peers.map(\.weight)
+        guard !weights.isEmpty else { return nil }
+        return CandidateRankWeight.inserted(at: insertIndex, among: weights, step: step)
+    }
+
     private func updatePlacementHint() {
-        let code = codeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let weightText = weightField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = codeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else {
             placementLabel.stringValue = ""
             return
         }
-        let weight: Int
-        if weightText.isEmpty {
-            weight = 0
-        } else if let value = Int(weightText) {
-            weight = value
-        } else {
-            placementLabel.stringValue = ""
+        if lookupPending {
+            placementLabel.stringValue = "正在查找同码词…"
             return
         }
-        let word = wordField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let peers = sameCodeHits.filter { $0.entry.text != word || $0.entry.code != code }
-        let ahead = peers.filter { ($0.entry.weight ?? 0) > weight }.count
-        placementLabel.stringValue = "第 \(ahead + 1) 位"
-    }
-
-    // 当前编码里已有词的最大权重，没有权重时按 0。
-    @objc private func applyWeightStep(_ sender: NSButton) {
-        let code = codeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let hits = DictLexiconIndex.shared.hits(code: code)
-        sameCodeHits = hits
-        let base = hits.compactMap(\.entry.weight).max() ?? 0
-        weightField.stringValue = String(base + sender.tag)
-        updatePlacementHint()
+        guard let weight = computedWeight() else {
+            placementLabel.stringValue = "没有同码词，不写权重"
+            return
+        }
+        let actual = CandidateRankWeight.index(for: weight, among: peers.map(\.weight))
+        placementLabel.stringValue = "第 \(actual + 1) 位 · 权重 \(weight)"
     }
 
     private func weightControls() -> NSView {
-        let steps = NSStackView()
-        steps.orientation = .horizontal
-        steps.spacing = 4
-        steps.alignment = .centerY
-        // n 是同编码词的最大权重，其余按钮在这个基础上加减。
-        for (title, delta) in [("n", 0), ("-10", -10), ("-1", -1), ("+1", 1), ("+10", 10)] {
-            let button = NSButton(title: title, target: self, action: #selector(applyWeightStep(_:)))
-            button.tag = delta
-            button.bezelStyle = .rounded
-            button.controlSize = .small
-            button.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
-            button.setContentHuggingPriority(.required, for: .horizontal)
-            steps.addArrangedSubview(button)
-        }
-        weightField.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        weightField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        placementLabel.font = .systemFont(ofSize: 12)
-        placementLabel.textColor = .secondaryLabelColor
-        placementLabel.setContentHuggingPriority(.required, for: .horizontal)
-        placementLabel.toolTip = "按当前权重，在同编码词里的名次。留空按 0 算。"
-        // 输入框和名次在上一行，加减按钮单独换行，避免和输入框挤在一起。
-        let fieldRow = NSStackView(views: [weightField, placementLabel])
-        fieldRow.orientation = .horizontal
-        fieldRow.alignment = .centerY
-        fieldRow.spacing = 8
-        let column = NSStackView(views: [fieldRow, steps])
-        column.orientation = .vertical
-        column.alignment = .leading
-        column.spacing = 6
-        fieldRow.translatesAutoresizingMaskIntoConstraints = false
-        fieldRow.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-        return column
+        let row = NSStackView(views: [stepControl, placementLabel])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+
+    private func chooseInsertIndex(_ index: Int) {
+        insertIndex = index
+        rebuildSameCodeChips()
+        updatePlacementHint()
+        fitPanel(anchorTop: panel.isVisible)
     }
 
     // Command+A / C / V / X / Z。输入法进程没有编辑菜单时，这些快捷键不会自动生效。
@@ -685,5 +781,609 @@ final class QuickAddWordPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         row.distribution = .fill
         row.spacing = 8
         return row
+    }
+}
+
+// MARK: - 方块
+
+private struct QuickAddChipItem {
+    enum Kind {
+        case group(Int)
+        case peer(Int)
+        case newWord
+        case moveToEnd
+    }
+
+    var title: String
+    var kind: Kind
+    var selected = false
+}
+
+/// 分组名按正常字号横向换行。选中的高亮，名称完整显示。
+private final class QuickAddGroupBoard: NSView {
+    var onSelect: ((Int) -> Void)?
+    private(set) var contentHeight: CGFloat = 22
+    private var labels: [QuickAddGroupNameView] = []
+    private let rowHeight: CGFloat = 20
+    private let spacingX: CGFloat = 12
+    private let spacingY: CGFloat = 6
+
+    override var isFlipped: Bool { true }
+
+    func reload(titles: [String], selected: Int, width: CGFloat) {
+        labels.forEach { $0.removeFromSuperview() }
+        labels = titles.enumerated().map { index, title in
+            let label = QuickAddGroupNameView(title: title, index: index)
+            label.isSelected = index == selected
+            addSubview(label)
+            return label
+        }
+        layoutNames(width: width)
+    }
+
+    func setSelected(_ index: Int) {
+        for label in labels {
+            label.isSelected = label.index == index
+        }
+    }
+
+    private func layoutNames(width: CGFloat) {
+        let maxWidth = max(width, 80)
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        for label in labels {
+            let size = label.fittingNameSize(maxWidth: maxWidth, height: rowHeight)
+            if x > 0, x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacingY
+            }
+            label.frame = NSRect(x: x, y: y, width: size.width, height: size.height)
+            x += size.width + spacingX
+        }
+        contentHeight = labels.isEmpty ? 0 : y + rowHeight
+        frame = NSRect(x: 0, y: 0, width: maxWidth, height: max(contentHeight, 1))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard let label = labels.first(where: { $0.frame.contains(point) }) else { return }
+        onSelect?(label.index)
+    }
+}
+
+private final class QuickAddGroupNameView: NSView {
+    let index: Int
+    private let title: String
+    private let label = NSTextField(labelWithString: "")
+    var isSelected = false {
+        didSet { applyStyle() }
+    }
+
+    init(title: String, index: Int) {
+        self.title = title
+        self.index = index
+        super.init(frame: .zero)
+        label.stringValue = title
+        label.font = .systemFont(ofSize: 13)
+        label.lineBreakMode = .byClipping
+        label.drawsBackground = false
+        label.isBordered = false
+        label.isEditable = false
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+        applyStyle()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func fittingNameSize(maxWidth: CGFloat, height: CGFloat) -> NSSize {
+        // 按选中时的半粗体量宽度，选中前后都不会裁字。
+        let previous = label.font
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.sizeToFit()
+        let width = min(ceil(label.fittingSize.width) + 1, maxWidth)
+        label.font = previous
+        return NSSize(width: max(width, 12), height: height)
+    }
+
+    private func applyStyle() {
+        if isSelected {
+            label.font = .systemFont(ofSize: 13, weight: .semibold)
+            label.textColor = .controlAccentColor
+        } else {
+            label.font = .systemFont(ofSize: 13, weight: .regular)
+            label.textColor = .secondaryLabelColor
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        superview?.mouseDown(with: event)
+    }
+}
+
+/// 横向换行排列的方块。同编码词用这一套。
+private class QuickAddChipBoard: NSView {
+    var onSelect: ((Int) -> Void)?
+    var contentHeight: CGFloat { layoutHeight }
+    fileprivate var layoutHeight: CGFloat = 28
+    private var items: [QuickAddChipItem] = []
+    private var chips: [QuickAddChipView] = []
+    private let chipHeight: CGFloat = 26
+    private let spacingX: CGFloat = 6
+    private let spacingY: CGFloat = 6
+
+    override var isFlipped: Bool { true }
+
+    func reload(titles: [String], selected: Int, width: CGFloat) {
+        items = titles.enumerated().map { index, title in
+            QuickAddChipItem(title: title, kind: .group(index), selected: index == selected)
+        }
+        rebuildChips()
+        layoutChips(width: width)
+    }
+
+    func setSelected(_ index: Int) {
+        for i in items.indices {
+            if case .group(let group) = items[i].kind {
+                items[i].selected = group == index
+            }
+        }
+        for (i, chip) in chips.enumerated() where items.indices.contains(i) {
+            chip.apply(items[i])
+        }
+    }
+
+    fileprivate func rebuildChips() {
+        chips.forEach { $0.removeFromSuperview() }
+        chips = items.map { item in
+            let chip = QuickAddChipView()
+            chip.apply(item)
+            addSubview(chip)
+            return chip
+        }
+    }
+
+    @discardableResult
+    fileprivate func layoutChips(width: CGFloat) -> CGFloat {
+        let maxWidth = max(width, 80)
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        for (index, chip) in chips.enumerated() {
+            let size = chip.fittingChipSize(maxWidth: maxWidth, height: chipHeight)
+            if x > 0, x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacingY
+                rowHeight = 0
+            }
+            chip.frame = NSRect(x: x, y: y, width: size.width, height: size.height)
+            chip.itemIndex = index
+            x += size.width + spacingX
+            rowHeight = max(rowHeight, size.height)
+        }
+        layoutHeight = chips.isEmpty ? 0 : y + rowHeight
+        frame = NSRect(x: 0, y: 0, width: maxWidth, height: max(layoutHeight, 1))
+        return layoutHeight
+    }
+
+    fileprivate func chipIndex(at point: NSPoint) -> Int? {
+        chips.firstIndex { $0.frame.contains(point) }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard let index = chipIndex(at: point), items.indices.contains(index) else { return }
+        if case .group(let group) = items[index].kind {
+            onSelect?(group)
+        }
+    }
+}
+
+/// 同码词横向换行。点现有词插到它前面，拖动新词时用虚线框占位。
+private final class QuickAddSameCodeBoard: QuickAddChipBoard {
+    var onChooseInsertIndex: ((Int) -> Void)?
+    var onPreviewInsertIndex: ((Int) -> Void)?
+
+    private var peers: [SameCodePeer] = []
+    private var newText = ""
+    private var insertIndex = 0
+    private var step = 5
+    private var boardWidth: CGFloat = 400
+    private var dragging = false
+    private var dragOriginIndex = 0
+    private var dragHoverIndex: Int?
+    private var overlay: QuickAddChipView?
+    private var placeholder: QuickAddPlaceholderView?
+    private var dragGrab = NSPoint.zero
+
+    func reload(peers: [SameCodePeer], newText: String, insertIndex: Int, step: Int, width: CGFloat) {
+        if dragging { return }
+        self.peers = peers
+        self.newText = newText
+        self.insertIndex = insertIndex
+        self.step = step
+        boardWidth = width
+        rebuildSlots()
+    }
+
+    private func rebuildSlots() {
+        let weights = peers.map(\.weight)
+        guard !weights.isEmpty else {
+            reload(titles: [], selected: -1, width: boardWidth)
+            return
+        }
+        let weight = CandidateRankWeight.inserted(at: insertIndex, among: weights, step: step)
+        let actual = CandidateRankWeight.index(for: weight, among: weights)
+        let limit = min(peers.count, 40)
+        var next: [QuickAddChipItem] = []
+        let fresh = QuickAddChipItem(title: newText.isEmpty ? "新词" : newText, kind: .newWord)
+        if actual >= limit {
+            for index in 0..<limit {
+                next.append(QuickAddChipItem(title: peers[index].text, kind: .peer(index)))
+            }
+            next.append(fresh)
+        } else {
+            for index in 0...limit {
+                if index == actual { next.append(fresh) }
+                if index < limit {
+                    next.append(QuickAddChipItem(title: peers[index].text, kind: .peer(index)))
+                }
+            }
+        }
+        if actual < peers.count {
+            next.append(QuickAddChipItem(title: "末", kind: .moveToEnd))
+        }
+        setItems(next)
+        layoutChips(width: boardWidth)
+        if dragging {
+            hideNewWordChip()
+            placePlaceholder()
+        }
+    }
+
+    private func setItems(_ next: [QuickAddChipItem]) {
+        // 父类 items 是 private，这里通过重新加载实现不了异构芯片，改为自己重建。
+        storedChips.forEach { $0.removeFromSuperview() }
+        storedItems = next
+        storedChips = next.map { item in
+            let chip = QuickAddChipView()
+            chip.apply(item)
+            addSubview(chip)
+            return chip
+        }
+        // 拖动时占位框和新词浮层要留在方块上面。
+        if let placeholder { addSubview(placeholder) }
+        if let overlay { addSubview(overlay) }
+    }
+
+    private var storedItems: [QuickAddChipItem] = []
+    private var storedChips: [QuickAddChipView] = []
+
+    @discardableResult
+    override func layoutChips(width: CGFloat) -> CGFloat {
+        boardWidth = max(width, 80)
+        let maxWidth = boardWidth
+        var x: CGFloat = 4
+        var y: CGFloat = 6
+        var rowHeight: CGFloat = 0
+        for (index, chip) in storedChips.enumerated() {
+            let size = chip.fittingChipSize(maxWidth: maxWidth - 8, height: 26)
+            if x > 4, x + size.width > maxWidth - 4 {
+                x = 4
+                y += rowHeight + 6
+                rowHeight = 0
+            }
+            chip.frame = NSRect(x: x, y: y, width: size.width, height: size.height)
+            chip.itemIndex = index
+            x += size.width + 6
+            rowHeight = max(rowHeight, size.height)
+        }
+        let height = storedChips.isEmpty ? 0 : y + rowHeight + 6
+        frame = NSRect(x: 0, y: 0, width: maxWidth, height: max(height, 1))
+        layoutHeight = height
+        return height
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        let start = convert(event.locationInWindow, from: nil)
+        guard let index = storedChips.firstIndex(where: { $0.frame.contains(start) }),
+              storedItems.indices.contains(index) else { return }
+        let item = storedItems[index]
+        var draggingNow = false
+        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp, .keyDown]) {
+            switch next.type {
+            case .leftMouseDragged:
+                let point = convert(next.locationInWindow, from: nil)
+                if !draggingNow {
+                    guard case .newWord = item.kind else { continue }
+                    guard hypot(point.x - start.x, point.y - start.y) >= 4 else { continue }
+                    draggingNow = true
+                    beginDrag(from: index, at: start)
+                }
+                updateDrag(at: point)
+            case .leftMouseUp:
+                if draggingNow {
+                    finishDrag(commit: true)
+                } else {
+                    handleClick(item)
+                }
+                return
+            case .keyDown where draggingNow && next.keyCode == UInt16(kVK_Escape):
+                finishDrag(commit: false)
+                return
+            default:
+                break
+            }
+        }
+    }
+
+    private func handleClick(_ item: QuickAddChipItem) {
+        switch item.kind {
+        case .peer(let index):
+            onChooseInsertIndex?(index)
+        case .moveToEnd:
+            onChooseInsertIndex?(peers.count)
+        case .newWord, .group:
+            break
+        }
+    }
+
+    private func beginDrag(from index: Int, at point: NSPoint) {
+        dragging = true
+        dragOriginIndex = insertIndex
+        dragHoverIndex = insertIndex
+        let chip = storedChips[index]
+        dragGrab = NSPoint(x: point.x - chip.frame.minX, y: point.y - chip.frame.minY)
+        let ghost = QuickAddChipView()
+        ghost.apply(QuickAddChipItem(title: chip.title, kind: .newWord))
+        ghost.frame = chip.frame
+        ghost.wantsLayer = true
+        ghost.layer?.masksToBounds = false
+        ghost.layer?.shadowColor = NSColor.black.cgColor
+        ghost.layer?.shadowOpacity = 0.22
+        ghost.layer?.shadowRadius = 6
+        ghost.layer?.shadowOffset = CGSize(width: 0, height: -2)
+        addSubview(ghost)
+        overlay = ghost
+        let box = QuickAddPlaceholderView(frame: chip.frame)
+        addSubview(box)
+        placeholder = box
+        hideNewWordChip()
+    }
+
+    private func updateDrag(at point: NSPoint) {
+        guard dragging, let overlay else { return }
+        overlay.frame.origin = NSPoint(x: point.x - dragGrab.x, y: point.y - dragGrab.y)
+        let target = targetInsertIndex(at: point)
+        movePreview(to: target)
+        placePlaceholder()
+        overlay.frame.origin = NSPoint(x: point.x - dragGrab.x, y: point.y - dragGrab.y)
+        addSubview(overlay)
+    }
+
+    private func movePreview(to index: Int) {
+        guard index != insertIndex else { return }
+        let weights = peers.map(\.weight)
+        guard !weights.isEmpty else { return }
+        let nextPlace = CandidateRankWeight.index(
+            for: CandidateRankWeight.inserted(at: index, among: weights, step: step),
+            among: weights
+        )
+        let currentPlace = CandidateRankWeight.index(
+            for: CandidateRankWeight.inserted(at: insertIndex, among: weights, step: step),
+            among: weights
+        )
+        // 权重相同的一段不能插到中间，名次没变就先别重排。
+        guard nextPlace != currentPlace else { return }
+        insertIndex = index
+        dragHoverIndex = index
+        onPreviewInsertIndex?(index)
+        rebuildSlots()
+    }
+
+    private func hideNewWordChip() {
+        for (index, item) in storedItems.enumerated() where storedChips.indices.contains(index) {
+            if case .newWord = item.kind {
+                storedChips[index].alphaValue = 0
+            }
+        }
+    }
+
+    private func placePlaceholder() {
+        guard let placeholder else { return }
+        if let chip = storedChips.enumerated().first(where: { storedItems[$0.offset].kind.isNewWord })?.element {
+            placeholder.frame = chip.frame
+            placeholder.isHidden = false
+        } else {
+            placeholder.isHidden = true
+        }
+    }
+
+    // 落在哪条词上，新词就插到它前面。
+    private func targetInsertIndex(at point: NSPoint) -> Int {
+        if storedChips.isEmpty { return insertIndex }
+        if let first = storedChips.first, point.y < first.frame.minY - 4 {
+            return 0
+        }
+        if let last = storedChips.last, point.y > last.frame.maxY + 8 {
+            return peers.count
+        }
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        var bestIndex = insertIndex
+        var bestMidY = CGFloat.greatestFiniteMagnitude
+        for (index, chip) in storedChips.enumerated() where storedItems.indices.contains(index) {
+            let target: Int
+            switch storedItems[index].kind {
+            case .newWord:
+                target = insertIndex
+            case .peer(let peer):
+                target = peer
+            case .moveToEnd:
+                target = peers.count
+            case .group:
+                continue
+            }
+            let dx = max(0, max(chip.frame.minX - point.x, point.x - chip.frame.maxX))
+            let dy = max(0, max(chip.frame.minY - point.y, point.y - chip.frame.maxY))
+            let distance = hypot(dx, dy)
+            if distance < bestDistance - 0.5 || (abs(distance - bestDistance) <= 0.5 && chip.frame.midY < bestMidY) {
+                bestDistance = distance
+                bestIndex = target
+                bestMidY = chip.frame.midY
+            }
+        }
+        return bestIndex
+    }
+
+    private func finishDrag(commit: Bool) {
+        guard dragging else { return }
+        let chosen = dragHoverIndex ?? insertIndex
+        overlay?.removeFromSuperview()
+        overlay = nil
+        placeholder?.removeFromSuperview()
+        placeholder = nil
+        dragging = false
+        storedChips.forEach { $0.alphaValue = 1 }
+        if commit {
+            insertIndex = chosen
+            onChooseInsertIndex?(chosen)
+        } else {
+            insertIndex = dragOriginIndex
+            onPreviewInsertIndex?(dragOriginIndex)
+            rebuildSlots()
+        }
+        dragHoverIndex = nil
+    }
+}
+
+private extension QuickAddChipItem.Kind {
+    var isNewWord: Bool {
+        if case .newWord = self { return true }
+        return false
+    }
+}
+
+private final class QuickAddChipView: NSView {
+    private let label = NSTextField(labelWithString: "")
+    private(set) var title = ""
+    var itemIndex = 0
+    private var item: QuickAddChipItem?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.masksToBounds = true
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.alignment = .center
+        label.lineBreakMode = .byClipping
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if let item { apply(item) }
+    }
+
+    func apply(_ item: QuickAddChipItem) {
+        self.item = item
+        title = item.title
+        label.stringValue = item.title
+        layer?.borderWidth = 0
+        switch item.kind {
+        case .group:
+            if item.selected {
+                layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+                label.textColor = .white
+            } else {
+                paintChip(fill: Self.peerFill, text: .labelColor)
+            }
+        case .newWord:
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            }
+            label.textColor = .white
+        case .moveToEnd:
+            paintChip(fill: Self.endFill, text: .labelColor)
+        case .peer:
+            // 实心灰底，避免淡底和文字、窗口底色糊在一起。
+            paintChip(fill: Self.peerFill, text: .labelColor)
+        }
+    }
+
+    private func paintChip(fill: NSColor, text: NSColor) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = fill.cgColor
+            layer?.borderWidth = 1
+            layer?.borderColor = Self.peerBorder.cgColor
+        }
+        label.textColor = text
+    }
+
+    // 接近系统灰块，浅色和深色下都和正文拉开。
+    private static let peerFill = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.32, green: 0.32, blue: 0.34, alpha: 1)
+            : NSColor(srgbRed: 0.86, green: 0.86, blue: 0.88, alpha: 1)
+    }
+
+    private static let endFill = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.24, green: 0.24, blue: 0.26, alpha: 1)
+            : NSColor(srgbRed: 0.92, green: 0.92, blue: 0.94, alpha: 1)
+    }
+
+    private static let peerBorder = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.48, green: 0.48, blue: 0.50, alpha: 1)
+            : NSColor(srgbRed: 0.68, green: 0.68, blue: 0.71, alpha: 1)
+    }
+
+    func fittingChipSize(maxWidth: CGFloat, height: CGFloat) -> NSSize {
+        label.sizeToFit()
+        // 文字框自身还有左右内边距，按 fittingSize 留足，避免词被裁成省略号。
+        let width = min(max(ceil(label.fittingSize.width) + 18, 36), maxWidth)
+        return NSSize(width: width, height: height)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        superview?.mouseDown(with: event)
+    }
+}
+
+private final class QuickAddPlaceholderView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.75, dy: 0.75)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
+        NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
+        path.fill()
+        path.lineWidth = 1.5
+        path.setLineDash([3, 2], count: 2, phase: 0)
+        NSColor.controlAccentColor.setStroke()
+        path.stroke()
     }
 }
