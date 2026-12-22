@@ -118,6 +118,21 @@ enum RimeBehaviorPrefs {
         }
     }
 
+    /// 单按 Shift 切换中英。默认开；关掉后 Shift 只作大写，中英改用 ⌃⇧2
+    static var shiftTogglesAscii: Bool {
+        get {
+            // 设置在另一个进程里改，读之前先同步，避免输入法还拿着旧值。
+            defaults.synchronize()
+            guard defaults.object(forKey: Keys.shiftTogglesAscii) != nil else { return true }
+            return defaults.bool(forKey: Keys.shiftTogglesAscii)
+        }
+        set {
+            defaults.set(newValue, forKey: Keys.shiftTogglesAscii)
+            defaults.synchronize()
+            DistributedNotificationCenter.default().post(name: didChangeNotification, object: nil)
+        }
+    }
+
     // 每页候选数 → menu/page_size
     static var pageSize: Int {
         get {
@@ -231,6 +246,7 @@ enum RimeBehaviorPrefs {
         static let clearEmptyCode = "rime.clearEmptyCode"
         static let enterClearsCode = "rime.enterClearsCode"
         static let autoSelectUniqueFourCode = "rime.autoSelectUniqueFourCode"
+        static let shiftTogglesAscii = "rime.shiftTogglesAscii"
     }
 }
 

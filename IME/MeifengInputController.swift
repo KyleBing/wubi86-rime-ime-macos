@@ -722,7 +722,8 @@ final class MeifengInputController: IMKInputController {
         let shouldToggle = wasShiftDown && shiftIsSticky && !sawOtherKeyWithShift
         shiftIsSticky = false
         sawOtherKeyWithShift = false
-        guard shouldToggle else { return false }
+        // 输入习惯关掉后，单按 Shift 不再切中英；大写锁定提示仍走上面。
+        guard shouldToggle, RimeBehaviorPrefs.shiftTogglesAscii else { return false }
 
         sharedAsciiMode.toggle()
         if let controller {
