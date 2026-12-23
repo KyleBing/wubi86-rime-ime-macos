@@ -81,6 +81,93 @@ enum RimeResourceDeployer {
         return names
     }
 
+    // 旧主词库还引用 iOS 仓词库。去掉引用后不再补这份文件；里面若还有词条，先并进用户词。
+    static func retireHamsterDict(at root: URL) {
+        let fm = FileManager.default
+        var changed = false
+        if let items = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for item in items where item.lastPathComponent.hasSuffix(".dict.yaml") {
+                guard let text = try? String(contentsOf: item, encoding: .utf8),
+                      text.contains("wubi86_jidian_user_hamster") else { continue }
+                let updated = removingHamsterImport(from: text)
+                guard updated != text else { continue }
+                do {
+                    try updated.write(to: item, atomically: true, encoding: .utf8)
+                    changed = true
+                } catch {}
+            }
+        }
+        let hamster = root.appendingPathComponent("wubi86_jidian_user_hamster.dict.yaml")
+        if fm.fileExists(atPath: hamster.path) {
+            let entries = UserDictWriter.loadDocument(from: hamster).allEntries
+            if !entries.isEmpty {
+                mergeHamsterEntries(entries, into: root.appendingPathComponent("wubi86_jidian_user.dict.yaml"))
+            }
+            try? fm.removeItem(at: hamster)
+            changed = true
+        }
+        if changed {
+            UserDictWriter.markNeedsDeploy()
+        }
+    }
+
+    // 只删 import_tables 里的 hamster 项，正文和其它引用保持不动
+    static func removingHamsterImport(from text: String) -> String {
+        let hadCRLF = text.contains("\r\n")
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        guard let header = try? NSRegularExpression(pattern: "^import_tables[ \\t]*:"),
+              let nextKey = try? NSRegularExpression(pattern: "^[A-Za-z0-9_]+[ \\t]*:"),
+              let item = try? NSRegularExpression(pattern: "^[ \\t]+-[ \\t]+([A-Za-z0-9_.-]+)")
+        else { return text }
+        var kept: [String] = []
+        var inSection = false
+        var removed = false
+        for line in normalized.components(separatedBy: "\n") {
+            let range = NSRange(location: 0, length: (line as NSString).length)
+            if !inSection {
+                if header.firstMatch(in: line, range: range) != nil { inSection = true }
+                kept.append(line)
+                continue
+            }
+            if nextKey.firstMatch(in: line, range: range) != nil {
+                inSection = false
+                kept.append(line)
+                continue
+            }
+            if let match = item.firstMatch(in: line, range: range), match.numberOfRanges > 1 {
+                let name = (line as NSString).substring(with: match.range(at: 1))
+                if name == "wubi86_jidian_user_hamster" {
+                    removed = true
+                    continue
+                }
+            }
+            kept.append(line)
+        }
+        guard removed else { return text }
+        let joined = kept.joined(separator: "\n")
+        return hadCRLF ? joined.replacingOccurrences(of: "\n", with: "\r\n") : joined
+    }
+
+    // 用户词里还没有的仓词条，追加到第一组
+    private static func mergeHamsterEntries(_ entries: [UserDictEntry], into url: URL) {
+        var doc = FileManager.default.fileExists(atPath: url.path)
+            ? UserDictWriter.loadDocument(from: url)
+            : .empty
+        var seen = Set(doc.allEntries.map { "\($0.text)\t\($0.code)" })
+        let fresh = entries.filter { seen.insert("\($0.text)\t\($0.code)").inserted }
+        guard !fresh.isEmpty else { return }
+        if doc.groups.isEmpty {
+            doc.groups = [UserDictGroup(name: "", entries: fresh)]
+        } else {
+            doc.groups[0].entries.append(contentsOf: fresh)
+        }
+        try? UserDictWriter.saveDocument(doc, to: url)
+    }
+
     /// 目录根上是否已有任意 Rime 方案。有的话就直接用，不再补内置文件。
     static func containsSchemaFile(at root: URL) -> Bool {
         guard let items = try? FileManager.default.contentsOfDirectory(
@@ -115,6 +202,7 @@ enum RimeResourceDeployer {
         if containsSchemaFile(at: user) {
             disableSchemaAutoSelectIfNeeded(at: user)
             keepCompletionCommentsIfNeeded(at: user)
+            retireHamsterDict(at: user)
             return (user, user)
         }
         copyMissingBundledFiles(into: user)
@@ -132,6 +220,7 @@ enum RimeResourceDeployer {
             if schemaOK && dictOK {
                 disableSchemaAutoSelectIfNeeded(at: user)
                 keepCompletionCommentsIfNeeded(at: user)
+                retireHamsterDict(at: user)
                 return (user, user)
             }
         }
@@ -140,6 +229,7 @@ enum RimeResourceDeployer {
         }
         disableSchemaAutoSelectIfNeeded(at: user)
         keepCompletionCommentsIfNeeded(at: user)
+        retireHamsterDict(at: user)
         return (user, user)
     }
 
