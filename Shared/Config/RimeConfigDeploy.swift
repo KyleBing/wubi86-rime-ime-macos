@@ -17,8 +17,6 @@ enum RimeConfigDeploy {
         if let problem = RimeFileLayout.validateSchemeRoot(at: userURL) {
             return .failure(problem)
         }
-        // 旧目录若还引用 iOS 仓词库，先去掉引用再补其它缺表
-        RimeResourceDeployer.retireHamsterDict(at: userURL)
         // 缺的 import_tables 先补空表，否则主词库整本编不出来
         RimeResourceDeployer.ensureMissingImportedDicts(at: userURL)
         do {
